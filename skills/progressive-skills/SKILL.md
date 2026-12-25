@@ -35,3 +35,5 @@ directory as `.progressive-skills/`.
   user actually uses for this kind of work — that sentence is what future
   searches match against, so name what the set covers and when to reach
   for it.
+- Before `add`, `search` first to check whether the set is already
+  stored; if a collision message appears, follow its next step.

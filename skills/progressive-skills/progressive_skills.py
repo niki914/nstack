@@ -5,11 +5,13 @@ them locally, and print the exact next command for the calling agent."""
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlparse
 
 DESC_LIMIT = 200
 PAGE_SIZE = 50
@@ -151,9 +153,99 @@ def cmd_search(args):
 
 # ---------------- add ----------------
 
-def set_name_from_url(url):
-    name = url.rstrip("/").rsplit("/", 1)[-1]
-    return name[: -len(".git")] if name.endswith(".git") else name
+def normalized_source(url):
+    """Source identity for comparison: ignore trailing / and .git, case."""
+    u = url.strip().rstrip("/")
+    if u.lower().endswith(".git"):
+        u = u[:-4].rstrip("/")
+    if "://" in u or ("@" in u and ":" in u):  # https and ssh forms of one repo
+        owner, repo = url_owner_repo(u)
+        return f"{owner}/{repo}".lower()
+    return u.lower()
+
+
+def url_owner_repo(url):
+    """(owner, repo) from an https/ssh/git URL or a local path."""
+    u = url.strip().rstrip("/")
+    if "://" in u:
+        parts = [p for p in urlparse(u).path.split("/") if p]
+    elif "@" in u and ":" in u:  # git@host:owner/repo
+        parts = [p for p in u.split(":", 1)[1].split("/") if p]
+    else:  # local path
+        parts = [p for p in u.split("/") if p and p != "."]
+    if not parts:
+        return "", ""
+    repo = parts[-1]
+    if repo.lower().endswith(".git"):
+        repo = repo[:-4]
+    return (parts[-2] if len(parts) >= 2 else ""), repo
+
+
+def candidate_names(url, explicit):
+    """Names to try, best first. Generic skill(s) repos are always
+    namespaced owner_repo; others fall back to owner_repo on collision."""
+    if explicit:
+        return [explicit]
+    owner, repo = url_owner_repo(url)
+    if not repo:
+        return []
+    namespaced = f"{owner}_{repo}" if owner else repo
+    if repo.lower() in {"skill", "skills"}:
+        return [namespaced]
+    return [repo] if namespaced == repo else [repo, namespaced]
+
+
+def existing_source(target):
+    marker = target / "SKILL_SET.md"
+    return parse_frontmatter(marker).get("source") or None if marker.is_file() else None
+
+
+def add_rerun(url, desc=None, set_name=None, force=False):
+    cmd = f'{PROG} add {url} --desc "{desc or "<one sentence>"}"'
+    if set_name:
+        cmd += f' --name "{set_name}"'
+    return cmd + (" --force" if force else "")
+
+
+def choose_target(root, url, explicit, force):
+    """Pick the storage name before any downloading, from local metadata:
+    first free candidate wins; a same-source hit stops and asks (fail),
+    a different-source hit falls through to the namespaced candidate."""
+    candidates = candidate_names(url, explicit)
+    if not candidates:
+        fail(f"Error: cannot derive a set name from URL: {url}\n"
+             f'Next: rerun with --name "<set-name>" to choose one.')
+    taken = []
+    for cand in candidates:
+        target = root / cand
+        if not target.exists():
+            return cand, target
+        src = existing_source(target)
+        if src and normalized_source(src) == normalized_source(url):
+            if force:
+                return cand, target
+            fail(
+                f"Error: skill set `{cand}` is already stored from this "
+                f"same source at {target}.\nSource: {src}\n"
+                "Ask the user: use it as-is, or update it to the current "
+                "upstream?\n"
+                f"Next: {list_cmd(cand)} — or, to update after the user "
+                f"confirms, rerun: "
+                + add_rerun(url, set_name=explicit, force=True)
+            )
+        taken.append((cand, target, src))
+    lines = [
+        "Error: every candidate name for this URL is already taken by a "
+        "different source:",
+    ] + [
+        f"- `{c}` at {t} (source: {s or 'unknown — no SKILL_SET.md metadata'})"
+        for c, t, s in taken
+    ]
+    lines.append(
+        "Ask the user for a name for this set, then rerun:\n"
+        f"Next: {add_rerun(url, set_name='<unused-name>')}"
+    )
+    fail("\n".join(lines))
 
 
 def cmd_add(args):
@@ -162,25 +254,25 @@ def cmd_add(args):
             "Error: --desc is required; there is no fallback description.\n"
             "Write one sentence from the user's words or the repo they "
             "pointed to: what the set covers and when to reach for it.\n"
-            f'Next: {PROG} add {args.url} --desc "<one sentence>"'
+            f"Next: {add_rerun(args.url, set_name=args.set_name)}"
+        )
+    if args.set_name and not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._-]*", args.set_name
+    ):
+        fail(
+            f"Error: invalid --name \"{args.set_name}\".\n"
+            "A set name starts with a letter or digit and then contains "
+            "only letters, digits, -, _ or . (no paths).\n"
+            f"Next: {add_rerun(args.url, args.desc, '<set-name>')}"
         )
     if not shutil.which("git"):
         fail(
             "Error: git not found on PATH; cannot download skill sets.\n"
-            f"Next: install git, then rerun: {PROG} add {args.url} "
-            f'--desc "{args.desc}"'
+            f"Next: install git, then rerun: "
+            + add_rerun(args.url, args.desc, args.set_name)
         )
-    name = set_name_from_url(args.url)
-    if not name:
-        fail(f"Error: cannot derive a set name from URL: {args.url}")
     root = Path.cwd() / ".progressive-skills"
-    target = root / name
-    if target.exists() and not args.force:
-        fail(
-            f"Error: skill set `{name}` already exists at {target}.\n"
-            f"Next: {PROG} list {name} — or rerun add with --force to "
-            "replace it."
-        )
+    name, target = choose_target(root, args.url, args.set_name, args.force)
     tmp = Path(tempfile.mkdtemp(prefix="progressive-skills-"))
     staging = None
     try:
@@ -370,7 +462,12 @@ def main():
     a = sub.add_parser("add", help="clone a skill set into ./.progressive-skills/")
     a.add_argument("url")
     a.add_argument("--desc", help="required: one sentence describing the set")
-    a.add_argument("--force", action="store_true", help="replace an existing set")
+    a.add_argument("--name", dest="set_name",
+                   help="store under this set name instead of deriving one "
+                        "(auto: owner_repo for skill/skills repos, and as "
+                        "fallback when the repo name is taken by another source)")
+    a.add_argument("--force", action="store_true",
+                   help="update/replace the existing set from the same source URL")
     a.set_defaults(fn=cmd_add)
 
     l = sub.add_parser("list", help="list skills in a downloaded set")
