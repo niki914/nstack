@@ -1,7 +1,6 @@
 ---
 name: meat-proxy
 description: "This is an on-demand skill. Never invoke it by yourself. Operate as the user's execution proxy to drive medium-to-large development tasks through delegation, trust-based acceptance, and lightweight verification."
-disable-model-invocation: true
 ---
 
 # Meat Proxy
